@@ -44,7 +44,7 @@ class Handler(BaseHTTPRequestHandler):
                 },
                 "developer": {
                     "name": "@SABBIR_XYZ10",
-                    "telegram": "https://t.me/sabbirxyz20",
+                    "telegram": "https://t.me/dev_xyz1",
                 },
             })
             return
