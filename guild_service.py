@@ -264,7 +264,7 @@ class GuildService:
             "deputy_captain": deputy,
             "extra_fields": extra,
             "developer": {
-                "name": "Tribhuj Bhai",
-                "telegram": "https://t.me/TribhujBhai",
+                "name": "@SABBIR_XYZ10",
+                "telegram": "https://t.me/dev_xyz1",
             },
         }
