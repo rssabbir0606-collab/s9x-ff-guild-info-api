@@ -3,6 +3,7 @@ import json
 import os
 import random
 import re
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
@@ -16,14 +17,26 @@ BD_IP = "103.109.214.211"
 LOGIN_BASE = "https://loginbp.ppmainecoonghj.com"
 CLIENT_SECRET = "2ee44819e9b4598845141067b281621874d0d5d7af9d8f7e00c1e54715b7d1e3"
 
-# Guest accounts come from this external generator API only.
-# There is no guest-account generation logic inside this project.
-GUEST_GENERATOR_URL = os.environ.get(
-    "GUEST_GENERATOR_URL", "https://guest-acc-generator-ob56.vercel.app/gen")
-MAX_ACCOUNT_ATTEMPTS = 10
+# ---------------------------------------------------------------------------
+# Fixed guest account used for all lookups.
+# No external guest-account generator is called.
+# ---------------------------------------------------------------------------
+FF_ACCOUNT_CONFIG = {
+    "uid": "8447357194",
+    "name": "",
+    "password": "4EAD27E60BB6E5D6C4936D6F21534C4A751919338108975D69B7F71790FF382D",
+    "account_id": "19124825238",
+    "access_token": "cb139521bd778fe35dc3d9cbbb8005355828a67671e6dfce3fec851895a3a907",
+    "jwt_token": (
+        "eyJhbGciOiJIUzI1NiIsInN2ciI6IjEiLCJ0eXAiOiJKV1QifQ."
+        "eyJhY2NvdW50X2lkIjoxOTEyNDgyNTIzOCwibmlja25hbWUiOiJaZ1JIVlFwZVZ5cFMiLCJub3RpX3JlZ2lvbiI6IkJEIiwibG9ja19yZWdpb24iOiJCRCIsImV4dGVybmFsX2lkIjoiMTVmN2QwZTA3Yzk2ZmU0ZmVkM2FiMGEyMzE0NmM0ODkiLCJleHRlcm5hbF90eXBlIjo0LCJwbGF0X2lkIjowLCJjbGllbnRfdmVyc2lvbiI6IjEuMTM1LjMiLCJjbGllbnRfdmVyc2lvbl9jb2RlIjoiMjAxOTEyMTQ4OSIsImVtdWxhdG9yX3Njb3JlIjoxMDAsImlzX2VtdWxhdG9yIjp0cnVlLCJjb3VudHJ5X2NvZGUiOiJCRCIsImV4dGVybmFsX3VpZCI6ODQ0NzM1NzE5NCwicmVnX2F2YXRhciI6MTAyMDAwMDA3LCJzb3VyY2UiOjAsImxvY2tfcmVnaW9uX3RpbWUiOjE3OTQ1OTUxODMsImNsaWVudF90eXBlIjoxLCJzaWduYXR1cmVfbWQ1IjoiNzQyOGIyNTNkZWZjMTY0MDE4YzYwNGExZWJiZmViZGYiLCJ1c2luZ192ZXJzaW9uIjowLCJyZWxlYXNlX2NoYW5uZWwiOiJhbmRyb2lkIiwicmVsZWFzZV92ZXJzaW9uIjoiT0I1NiIsImV4cCI6MTc5NzY1ODU0NX0."
+        "3QcHNhnjPOP5EdVGzuTUytuLVlU9sKeZOxYYKSMPYF4"
+    ),
+    "region": "BD",
+}
+
 # Regions whose accounts live on the BP cluster (same cluster as BD).
-# If BD generator accounts cannot log in, an account from any of these
-# regions can still query a BD guild on the BP cluster.
+# Kept for compatibility with guild_service (BP cluster fallback logic).
 BP_FALLBACK_REGIONS = ["PK", "SG", "ID", "TH", "TW"]
 
 REGION_LANG = {"BD": "bn", "IND": "hi", "PK": "ur", "SG": "en", "ID": "id",
@@ -42,9 +55,6 @@ CLUSTER_CLIENT = {"BP": "https://clientbp.ppmainecoonghj.com",
                   "IND": "https://clientbp.freefireind.in",
                   "US": "https://client.us.freefiremobile.com"}
 
-# Accounts from the generator API were registered with a full client
-# profile, so MajorLogin must send the same full profile; a minimal
-# login payload gets a "Protection Bypass" response for them.
 REGIONAL_IPS = {
     "BD": ["103.145.210.140", "103.191.178.178", "103.191.179.228",
            "103.205.180.12", "103.108.144.50"],
@@ -71,11 +81,6 @@ VERCFG_SIGN = {"IND": "1.763c4ba554933976", "BD": "1.ca0297f5195a4bdf",
 DEFAULT_VERCFG_SIGN = "1.ca0297f5195a4bdf"
 GAME_VERSION = "1.135.3"
 CLIENT_VERSION_CODE = "2019121229"
-# Generator accounts were registered with a region-specific client version
-# (BD/BR: 1.135.4, IND: 1.135.3). MajorLogin must send the version the
-# account was registered with, otherwise Garena replies "Protection Bypass".
-# The exact version is read dynamically from the generator account's JWT
-# claims (client_version / client_version_code); this map is only a fallback.
 REGION_GAME_VERSION = {"BD": "1.135.4", "BR": "1.135.4", "IND": "1.135.3"}
 
 CLIENT_PROFILE = {
@@ -140,68 +145,28 @@ class MajorLogin:
             verify=False,
         )
         self._sessions = {}
+        self._login_lock = threading.Lock()
 
+    # ------------------------------------------------------------------
+    # Fixed account - no external generator is called.
+    # ------------------------------------------------------------------
     def fetch_guest_accounts(self, region, count=10):
-        """Get guest accounts from the external generator API.
+        """Return the fixed account configured in FF_ACCOUNT_CONFIG.
 
-        The generator is called with the region being tried, so the
-        accounts match that region. Its pool is small and some pooled
-        accounts no longer log in, so fetch several and de-duplicate:
-        the caller tries each unique account until one logs in.
-        Returns a list of (uid, password, game_version, version_code);
-        never logs credentials. The game version is the one the account
-        was registered with, read from its JWT claims.
+        The game version is read from the account's JWT claims so the
+        login payload matches the version the account was registered with.
         """
-        try:
-            r = self.client.get(GUEST_GENERATOR_URL,
-                                params={"count": count, "region": region},
-                                timeout=httpx.Timeout(30.0, connect=5.0))
-            r.raise_for_status()
-            data = r.json()
-        except Exception as e:
-            raise RuntimeError(
-                f"Guest generator API failed for region {region}: "
-                f"{type(e).__name__}") from None
-        raw_accounts = []
-        if isinstance(data, dict):
-            if data.get("status") not in (None, "success"):
-                raise RuntimeError(
-                    f"Guest generator API returned no account for region {region}.")
-            accounts = data.get("accounts")
-            if isinstance(accounts, list):
-                raw_accounts = accounts
-            elif data.get("uid"):
-                raw_accounts = [data]
-        elif isinstance(data, list):
-            raw_accounts = data
-        result = []
-        seen = set()
-        for account in raw_accounts:
-            if not isinstance(account, dict):
-                continue
-            uid = account.get("uid") or account.get("account_id") or account.get("id")
-            pwd = account.get("password") or account.get("pass") or account.get("pwd")
-            if not uid or not pwd or str(uid) in seen:
-                continue
-            seen.add(str(uid))
-            game_version, version_code = self._registered_version(account, region)
-            result.append((str(uid), str(pwd), game_version, version_code))
-        if not result:
-            raise RuntimeError(
-                f"Guest generator API returned no account for region {region}.")
-        return result
+        account = FF_ACCOUNT_CONFIG
+        game_version, version_code = self._registered_version(account, region)
+        return [(str(account["uid"]), str(account["password"]),
+                 game_version, version_code)]
 
     def fetch_guest_account(self, region):
         return self.fetch_guest_accounts(region, count=1)[0]
 
     @staticmethod
     def _registered_version(account, region):
-        """Client version the generator account was registered with.
-
-        Read dynamically from the account JWT claims when present
-        (client_version / client_version_code), else fall back to the
-        known per-region version.
-        """
+        """Client version the account was registered with (from JWT claims)."""
         version = REGION_GAME_VERSION.get(region, GAME_VERSION)
         code = CLIENT_VERSION_CODE
         token = account.get("jwt_token") or account.get("jwt") or ""
@@ -342,38 +307,49 @@ class MajorLogin:
             self._major_login(oid, at, region, game_version, version_code),
             oid, at, region, game_version, version_code)
 
+    # ------------------------------------------------------------------
+    # Session management with cluster-level cache
+    # ------------------------------------------------------------------
     def get_session(self, region="BD", force_refresh=False):
         now = time.time()
         cached = self._sessions.get(region)
         if not force_refresh and cached and (now - cached["ts"]) < 900:
             return cached
-        # Some pooled generator accounts no longer log in, so try every
-        # unique account the generator returns for this region (fetching
-        # more batches if needed) until one works.
-        last_error = None
-        tried = 0
-        while tried < MAX_ACCOUNT_ATTEMPTS:
-            accounts = self.fetch_guest_accounts(region, count=10)
-            fresh = [a for a in accounts if a[0] not in
-                     getattr(self, "_dead_uids", set())]
-            if not fresh:
-                break
-            for uid, pwd, game_version, version_code in fresh:
-                if tried >= MAX_ACCOUNT_ATTEMPTS:
-                    break
-                tried += 1
+        with self._login_lock:
+            # Re-check after acquiring lock.
+            now = time.time()
+            cached = self._sessions.get(region)
+            if not force_refresh and cached and (now - cached["ts"]) < 900:
+                return cached
+            # Cluster-level cache: any session on the same cluster can
+            # serve this region (e.g. a BD session works for PK guilds
+            # because both live on the BP cluster).
+            cluster = cluster_of(region)
+            if not force_refresh:
+                for cached_region, sess in self._sessions.items():
+                    if cluster_of(cached_region) == cluster and (now - sess["ts"]) < 900:
+                        self._sessions[region] = sess
+                        return sess
+            # Perform fresh login with the fixed account.
+            accounts = self.fetch_guest_accounts(region, count=1)
+            uid, pwd, game_version, version_code = accounts[0]
+            last_error = None
+            # Try logging in as the requested region first, then fall back
+            # to the account's own registered region.
+            regions_to_try = [region]
+            acct_region = FF_ACCOUNT_CONFIG.get("region", "BD")
+            if acct_region != region:
+                regions_to_try.append(acct_region)
+            for login_region in regions_to_try:
                 try:
-                    session = self.login_guest(uid, pwd, region,
+                    session = self.login_guest(uid, pwd, login_region,
                                                game_version, version_code)
-                    session["account_region"] = region
+                    session["account_region"] = login_region
                     self._sessions[region] = session
                     return session
                 except Exception as e:
                     last_error = e
-                    if not hasattr(self, "_dead_uids"):
-                        self._dead_uids = set()
-                    self._dead_uids.add(uid)
                     continue
-        raise RuntimeError(
-            f"Could not log in with a generated guest account for region "
-            f"{region} after {tried} attempts: {last_error}")
+            raise RuntimeError(
+                f"Could not log in with the configured account for region "
+                f"{region}: {last_error}")
